@@ -1,0 +1,552 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;29.0.13113456" "cmake;3.31.6"
+      - name: Get llama.cpp
+        run: |
+          git init llama.cpp
+          cd llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp.git
+          git fetch --depth 1 origin 115deee8ecfbbacb1ab8a6137b62aac1f2f0724d
+          git checkout FETCH_HEAD
+      - name: Patch app
+        working-directory: llama.cpp/examples/llama.android
+        run: |
+          rm app/src/main/java/com/example/llama/MessageAdapter.kt
+          cat > app/src/main/java/com/example/llama/MainActivity.kt <<'MOHAMED_KT_EOF'
+          package com.example.llama
+
+          import android.Manifest
+          import android.animation.ValueAnimator
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RadialGradient
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowInsets
+          import android.view.WindowManager
+          import android.view.inputmethod.EditorInfo
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.WindowCompat
+          import androidx.lifecycle.lifecycleScope
+          import com.arm.aichat.AiChat
+          import com.arm.aichat.InferenceEngine
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+
+          class AvatarView(ctx: Context) : View(ctx) {
+              var mode = 0
+                  set(v) { field = v; invalidate() }
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var t = 0f
+              private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                  duration = 1200
+                  repeatCount = ValueAnimator.INFINITE
+                  repeatMode = ValueAnimator.REVERSE
+                  addUpdateListener { t = it.animatedValue as Float; invalidate() }
+              }
+
+              override fun onAttachedToWindow() { super.onAttachedToWindow(); anim.start() }
+              override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
+
+              override fun onDraw(c: Canvas) {
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val base = minOf(width, height) / 2f
+                  val color = when (mode) {
+                      1 -> 0xFF3DDC97.toInt()
+                      2 -> 0xFFF5B942.toInt()
+                      3 -> 0xFF6FA8FF.toInt()
+                      else -> 0xFF9FB4D6.toInt()
+                  }
+                  val amp = if (mode == 0) 0.02f else 0.08f
+                  val r = base * (0.60f + amp * t)
+                  paint.style = Paint.Style.FILL
+                  paint.shader = RadialGradient(
+                      cx, cy, base,
+                      intArrayOf((0x88 shl 24) or (color and 0xFFFFFF), 0x00000000),
+                      floatArrayOf(0.5f, 1f), Shader.TileMode.CLAMP
+                  )
+                  c.drawCircle(cx, cy, base, paint)
+                  paint.shader = null
+                  paint.color = 0xFF14213D.toInt()
+                  c.drawCircle(cx, cy, r, paint)
+                  paint.style = Paint.Style.STROKE
+                  paint.strokeWidth = base * 0.04f
+                  paint.color = 0xFFC9D3E3.toInt()
+                  c.drawCircle(cx, cy, r, paint)
+                  paint.style = Paint.Style.FILL
+                  paint.color = color
+                  val eyeY = cy - r * 0.18f
+                  c.drawCircle(cx - r * 0.35f, eyeY, r * 0.09f, paint)
+                  c.drawCircle(cx + r * 0.35f, eyeY, r * 0.09f, paint)
+                  val open = if (mode == 3) 0.05f + 0.20f * t else 0.04f
+                  val mouth = RectF(cx - r * 0.28f, cy + r * 0.22f, cx + r * 0.28f, cy + r * (0.22f + open * 2f))
+                  c.drawRoundRect(mouth, r * 0.1f, r * 0.1f, paint)
+              }
+          }
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var avatar: AvatarView
+              private lateinit var statusTv: TextView
+              private lateinit var youTv: TextView
+              private lateinit var replyTv: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var dlPanel: LinearLayout
+              private lateinit var dlBtn: Button
+              private lateinit var dlTv: TextView
+              private lateinit var input: EditText
+              private lateinit var sendBtn: Button
+              private lateinit var micBtn: Button
+
+              private var engine: InferenceEngine? = null
+              private var ready = false
+              private var busy = false
+              private var genJob: Job? = null
+              private var recognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsOk = false
+
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  if (ok) startListening() else setStatus(0, "لازم تسمحلي بالميكروفون")
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun round(color: Int, r: Int) = GradientDrawable().apply {
+                  setColor(color); cornerRadius = dp(r).toFloat()
+              }
+
+              private fun tv(size: Float, color: Int = 0xFFE6EDF7.toInt()) = TextView(this).apply {
+                  textSize = size; setTextColor(color)
+              }
+
+              private fun btn(label: String, color: Int) = Button(this).apply {
+                  text = label; setTextColor(Color.WHITE); isAllCaps = false
+                  background = round(color, 24)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setBackgroundColor(0xFF0B1220.toInt())
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  }
+                  root.setOnApplyWindowInsetsListener { v, ins ->
+                      val b = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                      v.setPadding(dp(16) + b.left, dp(8) + b.top, dp(16) + b.right, dp(12) + b.bottom)
+                      ins
+                  }
+
+                  val title = tv(22f, 0xFFC9D3E3.toInt()).apply {
+                      text = "مساعد محمد"; gravity = Gravity.CENTER
+                  }
+                  root.addView(title)
+
+                  avatar = AvatarView(this)
+                  root.addView(avatar, LinearLayout.LayoutParams(dp(200), dp(200)))
+
+                  statusTv = tv(16f, 0xFF9FB4D6.toInt()).apply { gravity = Gravity.CENTER }
+                  root.addView(statusTv)
+
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
+                  youTv = tv(15f, 0xFF9FB4D6.toInt())
+                  replyTv = tv(19f).apply { setPadding(0, dp(8), 0, 0); setTextIsSelectable(true) }
+                  box.addView(youTv)
+                  box.addView(replyTv)
+                  scroll = ScrollView(this).apply { addView(box) }
+                  root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  dlPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; visibility = View.GONE }
+                  dlPanel.addView(tv(15f).apply {
+                      text = "لازم تنزّل نموذج الذكاء (حوالي 400 ميغا) مرة وحدة. بعدها يخدم من غير إنترنت."
+                      gravity = Gravity.CENTER
+                  })
+                  dlBtn = btn("نزّل النموذج", 0xFF2F6FDE.toInt())
+                  dlBtn.setOnClickListener { confirmDownload() }
+                  dlPanel.addView(dlBtn)
+                  dlTv = tv(14f, 0xFF9FB4D6.toInt()).apply { gravity = Gravity.CENTER }
+                  dlPanel.addView(dlTv)
+                  root.addView(dlPanel)
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                  input = EditText(this).apply {
+                      hint = "أكتب هوني…"
+                      setHintTextColor(0xFF6B7A90.toInt()); setTextColor(0xFFE6EDF7.toInt())
+                      background = round(0xFF18233A.toInt(), 20)
+                      setPadding(dp(16), dp(10), dp(16), dp(10))
+                      imeOptions = EditorInfo.IME_ACTION_SEND
+                      maxLines = 3
+                      setOnEditorActionListener { _, id, _ -> if (id == EditorInfo.IME_ACTION_SEND) { sendTyped(); true } else false }
+                  }
+                  sendBtn = btn("إرسال", 0xFF2F6FDE.toInt())
+                  sendBtn.setOnClickListener { sendTyped() }
+                  row.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  row.addView(sendBtn)
+                  root.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(10), 0, 0) }
+                  micBtn = Button(this).apply {
+                      text = "🎤"; textSize = 30f
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF2F6FDE.toInt()) }
+                      setOnClickListener { startListening() }
+                  }
+                  row2.addView(micBtn, LinearLayout.LayoutParams(dp(84), dp(84)))
+                  val newBtn = btn("محادثة جديدة", 0xFF39455C.toInt())
+                  newBtn.setOnClickListener { newChat() }
+                  row2.addView(newBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(16) })
+                  root.addView(row2)
+
+                  setContentView(root)
+                  WindowCompat.getInsetsController(window, root).isAppearanceLightStatusBars = false
+
+                  initTts()
+                  setStatus(2, "نحضّر…")
+                  if (modelFile().exists() && modelFile().length() > MIN_MODEL_BYTES) {
+                      loadEngine()
+                  } else {
+                      setStatus(0, "ما فماش نموذج")
+                      dlPanel.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun modelFile() = File(File(filesDir, "models"), MODEL_NAME)
+
+              private fun setStatus(mode: Int, text: String) {
+                  runOnUiThread { avatar.mode = mode; statusTv.text = text }
+              }
+
+              // ---------- النموذج ----------
+              private fun confirmDownload() {
+                  AlertDialog.Builder(this)
+                      .setTitle("تنزيل النموذج")
+                      .setMessage("باش ننزّل نموذج Qwen3 (حوالي 400 ميغا) من الإنترنت. تحب؟ يفضل Wi-Fi.")
+                      .setPositiveButton("إيه، نزّل") { _, _ -> downloadModel() }
+                      .setNegativeButton("لا", null)
+                      .show()
+              }
+
+              private fun downloadModel() {
+                  dlBtn.isEnabled = false
+                  setStatus(2, "ننزّل النموذج…")
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      val dir = File(filesDir, "models").apply { mkdirs() }
+                      val part = File(dir, "$MODEL_NAME.part")
+                      try {
+                          val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
+                          conn.connectTimeout = 20000
+                          conn.readTimeout = 30000
+                          conn.instanceFollowRedirects = true
+                          conn.setRequestProperty("User-Agent", "MohamedAssistant/1.0")
+                          val total = conn.contentLengthLong
+                          var done = 0L
+                          var lastPct = -1
+                          conn.inputStream.use { inp ->
+                              part.outputStream().use { out ->
+                                  val buf = ByteArray(256 * 1024)
+                                  while (true) {
+                                      val n = inp.read(buf)
+                                      if (n < 0) break
+                                      out.write(buf, 0, n)
+                                      done += n
+                                      val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                                      if (pct != lastPct) {
+                                          lastPct = pct
+                                          withContext(Dispatchers.Main) { dlTv.text = "$pct%  (${done / 1_000_000} / ${total / 1_000_000} MB)" }
+                                      }
+                                  }
+                              }
+                          }
+                          if (done < MIN_MODEL_BYTES) throw RuntimeException("الملف ناقص")
+                          part.renameTo(modelFile())
+                          withContext(Dispatchers.Main) { dlPanel.visibility = View.GONE }
+                          loadEngine()
+                      } catch (e: Exception) {
+                          part.delete()
+                          withContext(Dispatchers.Main) {
+                              dlBtn.isEnabled = true
+                              dlTv.text = "فشل التنزيل: ${e.message}"
+                          }
+                          setStatus(0, "فشل التنزيل، عاود")
+                      }
+                  }
+              }
+
+              private fun loadEngine() {
+                  setStatus(2, "نحمّل النموذج… (شوية صبر)")
+                  lifecycleScope.launch(Dispatchers.Default) {
+                      try {
+                          val e = AiChat.getInferenceEngine(applicationContext)
+                          engine = e
+                          e.loadModel(modelFile().path)
+                          e.setSystemPrompt(SYSTEM_PROMPT)
+                          ready = true
+                          setStatus(0, "جاهز. اضغط على الميكروفون")
+                      } catch (ex: Throwable) {
+                          setStatus(0, "خطأ في تحميل النموذج")
+                          withContext(Dispatchers.Main) { replyTv.text = "خطأ: ${ex.javaClass.simpleName} ${ex.message}" }
+                      }
+                  }
+              }
+
+              private fun newChat() {
+                  if (busy) return
+                  val e = engine ?: return
+                  ready = false
+                  youTv.text = ""; replyTv.text = ""
+                  setStatus(2, "محادثة جديدة…")
+                  lifecycleScope.launch(Dispatchers.Default) {
+                      try {
+                          e.cleanUp()
+                          e.loadModel(modelFile().path)
+                          e.setSystemPrompt(SYSTEM_PROMPT)
+                          ready = true
+                          setStatus(0, "جاهز")
+                      } catch (ex: Throwable) {
+                          setStatus(0, "خطأ: ${ex.message}")
+                      }
+                  }
+              }
+
+              // ---------- المحادثة ----------
+              private fun sendTyped() {
+                  val s = input.text.toString().trim()
+                  if (s.isEmpty()) return
+                  input.setText("")
+                  ask(s)
+              }
+
+              private fun clean(raw: String): String {
+                  var s = raw.replace(Regex("<think>.*?</think>", RegexOption.DOT_MATCHES_ALL), "")
+                  val i = s.indexOf("<think>")
+                  if (i >= 0) s = s.substring(0, i)
+                  return s.replace("<|im_end|>", "").replace("<|im_start|>", "").trim()
+              }
+
+              private fun ask(text: String) {
+                  val e = engine
+                  if (!ready || e == null) { Toast.makeText(this, "النموذج مازال ما جاهزش", Toast.LENGTH_SHORT).show(); return }
+                  if (busy) return
+                  busy = true
+                  tts?.stop()
+                  youTv.text = "إنت: $text"
+                  replyTv.text = ""
+                  setStatus(2, "نفكّر…")
+                  val sb = StringBuilder()
+                  genJob = lifecycleScope.launch(Dispatchers.Default) {
+                      try {
+                          e.sendUserPrompt("$text /no_think", 300).collect { tok ->
+                              sb.append(tok)
+                              val shown = clean(sb.toString())
+                              withContext(Dispatchers.Main) {
+                                  replyTv.text = shown
+                                  scroll.fullScroll(View.FOCUS_DOWN)
+                              }
+                          }
+                      } catch (ex: Throwable) {
+                          withContext(Dispatchers.Main) { replyTv.text = "خطأ: ${ex.message}" }
+                      }
+                      val finalText = clean(sb.toString())
+                      busy = false
+                      if (finalText.isNotEmpty()) speak(finalText) else setStatus(0, "جاهز")
+                  }
+              }
+
+              // ---------- الصوت ----------
+              private fun initTts() {
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          val t = tts ?: return@TextToSpeech
+                          var r = t.setLanguage(Locale("ar", "TN"))
+                          if (r < TextToSpeech.LANG_AVAILABLE) r = t.setLanguage(Locale("ar"))
+                          ttsOk = r >= TextToSpeech.LANG_AVAILABLE
+                          t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) { setStatus(3, "نحكي…") }
+                              override fun onDone(id: String?) { setStatus(0, "جاهز") }
+                              @Deprecated("deprecated in API")
+                              override fun onError(id: String?) { setStatus(0, "جاهز") }
+                          })
+                      }
+                  }
+              }
+
+              private fun speak(text: String) {
+                  if (!ttsOk) {
+                      setStatus(0, "جاهز (ما فماش صوت عربي. نزّلو من إعدادات الهاتف)")
+                      return
+                  }
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "mohamed")
+              }
+
+              private fun startListening() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      permLauncher.launch(Manifest.permission.RECORD_AUDIO); return
+                  }
+                  if (!ready) { Toast.makeText(this, "النموذج مازال ما جاهزش", Toast.LENGTH_SHORT).show(); return }
+                  if (busy) return
+                  tts?.stop()
+                  recognizer?.destroy()
+                  val rec = when {
+                      SpeechRecognizer.isOnDeviceRecognitionAvailable(this) -> SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                      SpeechRecognizer.isRecognitionAvailable(this) -> SpeechRecognizer.createSpeechRecognizer(this)
+                      else -> null
+                  }
+                  if (rec == null) { setStatus(0, "ما فماش تعرف على الصوت. أكتب بدل"); return }
+                  recognizer = rec
+                  rec.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) { setStatus(1, "نسمع فيك…") }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() { setStatus(2, "نفهم…") }
+                      override fun onError(code: Int) { setStatus(0, "ما سمعتش مليح (خطأ $code). عاود") }
+                      override fun onResults(r: Bundle?) {
+                          val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (t.isNullOrBlank()) setStatus(0, "ما سمعتش. عاود") else ask(t)
+                      }
+                      override fun onPartialResults(p: Bundle?) {
+                          val t = p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (!t.isNullOrBlank()) youTv.text = "إنت: $t"
+                      }
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-TN")
+                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                  }
+                  rec.startListening(i)
+              }
+
+              override fun onStop() {
+                  recognizer?.cancel()
+                  super.onStop()
+              }
+
+              override fun onDestroy() {
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+
+              companion object {
+                  const val MODEL_NAME = "Qwen3-0.6B-Q4_K_M.gguf"
+                  const val MODEL_URL = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+                  const val MIN_MODEL_BYTES = 390_000_000L
+                  const val SYSTEM_PROMPT =
+                      "إنت مساعد شخصي اسمو مساعد محمد. تحكي بالدارجة التونسية بكلمات قصيرة وواضحة. " +
+                      "جاوب في جملتين على الأكثر. محمد يبيع ديكور حيطان: خط عربي، لوحات قرآنية، براويز، وقطع مقصوصة بالليزر. " +
+                      "ما تخترعش معلومات. إذا ما تعرفش قول: ما نعرفش."
+              }
+          }
+          MOHAMED_KT_EOF
+          cat > app/src/main/AndroidManifest.xml <<'MOHAMED_MF_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <queries>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:extractNativeLibs="true"
+                  android:icon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.AiChatSample">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden|layoutDirection|locale"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          MOHAMED_MF_EOF
+          cat > app/src/main/res/values/strings.xml <<'MOHAMED_ST_EOF'
+          <resources>
+              <string name="app_name">مساعد محمد</string>
+          </resources>
+          MOHAMED_ST_EOF
+          sed -i 's/com.example.llama.aichat/com.mohamed.mosa3ed/' app/build.gradle.kts
+          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/; s/isShrinkResources = true/isShrinkResources = false/' app/build.gradle.kts
+          sed -i 's/listOf("arm64-v8a", "x86_64")/listOf("arm64-v8a")/' lib/build.gradle.kts
+          sed -i 's/arguments += "-DGGML_CPU_ALL_VARIANTS=ON"/arguments += "-DGGML_CPU_ALL_VARIANTS=OFF"\n                arguments += "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"/' lib/build.gradle.kts
+          sed -i 's/set(GGML_CPU_KLEIDIAI ON)/set(GGML_CPU_KLEIDIAI OFF)/' lib/src/main/cpp/CMakeLists.txt
+          echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
+          grep -n "arm64\|ALL_VARIANTS\|ARM_ARCH" lib/build.gradle.kts
+          grep -n "KLEIDIAI" lib/src/main/cpp/CMakeLists.txt
+      - name: Build
+        working-directory: llama.cpp/examples/llama.android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Mosa3ed v${{ github.run_number }}
+          files: llama.cpp/examples/llama.android/app/build/outputs/apk/debug/app-debug.apk
